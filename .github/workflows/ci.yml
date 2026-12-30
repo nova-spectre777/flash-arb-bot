@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: ["main", "safety/**"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci
+      - name: Compile Solidity
+        run: npm run compile
+      - name: Run tests
+        run: npm test
+      - name: Verify read-only safety guard
+        run: |
+          node -e "const c=require('./bot/config'); if(c.executionEnabled!==false || c.dryRun!==true) process.exit(1)"
+          node -e "const fs=require('fs'); const s=fs.readFileSync('./bot/index.js','utf8'); if(/new ethers\\.Wallet|\.sendTransaction\\(|\.startArbitrage\\(/.test(s)) process.exit(1)"
+      - name: Dependency audit
+        run: npm audit --audit-level=high
