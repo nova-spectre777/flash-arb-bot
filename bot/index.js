@@ -1,68 +1,99 @@
+
 const { ethers } = require("ethers");
 const config = require("./config");
+const { TOKENS, DEXES, TRADE_SIZES } = require("./discovery-config");
+const { discoverPools, buildRoutes } = require("./discovery");
 const { getEthUsdPrice, scanPair } = require("./scanner");
 const { maybeExecute } = require("./executor");
 
 async function main() {
-  console.log(`flash-arb-bot scan starting - DRY_RUN=${config.dryRun} - ${new Date().toISOString()}`);
   if (config.dryRun) {
-    console.log("Running in SIMULATION mode: opportunities are logged, no transaction is sent.");
+    throw new Error("Set DRY_RUN=false to enable live execution.");
+  }
+
+  if (!config.privateKey || !config.contractAddress) {
+    throw new Error("Missing wallet or executor configuration.");
   }
 
   const provider = new ethers.JsonRpcProvider(config.rpcUrl);
+  const wallet = new ethers.Wallet(config.privateKey, provider);
+  const network = await provider.getNetwork();
 
-  const [feeData, ethUsdPrice] = await Promise.all([
-    provider.getFeeData(),
-    getEthUsdPrice(provider, config.ethUsdRoute),
-  ]);
-  const gasPriceWei = feeData.gasPrice ?? feeData.maxFeePerGas ?? 0n;
-
-  if (ethUsdPrice !== null) {
-    console.log(`Reference price: 1 WETH ~= $${ethUsdPrice.toFixed(2)} (from ETH_USD_ROUTE_JSON)`);
-  } else {
-    console.log("No ETH_USD_ROUTE_JSON configured - USD filtering is disabled, using raw on-chain profit only.");
+  if (network.chainId !== 42161n) {
+    throw new Error("Wrong network: Arbitrum One required.");
   }
 
-  let scanned = 0;
-  let opportunities = 0;
-  let executed = 0;
+  const executor = new ethers.Contract(
+    config.contractAddress,
+    require("./abis").FLASH_ARB_EXECUTOR_ABI,
+    wallet
+  );
 
-  for (const pair of config.pairs) {
-    console.log(`\nScanning ${pair.label} ...`);
-    const results = await scanPair({ provider, pair, config, gasPriceWei, ethUsdPrice });
+  const owner = await executor.owner();
 
-    for (const result of results) {
-      scanned += 1;
+  if (owner.toLowerCase() !== wallet.address.toLowerCase()) {
+    throw new Error("Signing wallet is not the contract owner.");
+  }
 
-      if (result.error) {
-        console.log(`  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}: ERROR - ${result.error}`);
-        continue;
-      }
+  console.log("LIVE EXECUTION ENABLED");
+  console.log("Wallet:", wallet.address);
+  console.log("Executor:", config.contractAddress);
 
-      const profitStr = ethers.formatUnits(result.grossProfit, pair.borrowedToken.decimals);
-      const usdStr = result.netProfitUsd !== null ? ` (~$${result.netProfitUsd.toFixed(2)} net)` : "";
+  const feeData = await provider.getFeeData();
+  const gasPriceWei = feeData.gasPrice ?? feeData.maxFeePerGas;
+
+  const ethUsdPrice = await getEthUsdPrice(
+    provider,
+    config.ethUsdRoute
+  ).catch(() => null);
+
+  if (ethUsdPrice === null) {
+    throw new Error("ETH/USD price unavailable. Refusing live execution.");
+  }
+
+  const pools = await discoverPools(
+    provider,
+    Object.values(TOKENS),
+    DEXES
+  );
+
+  const routes = buildRoutes(
+    pools,
+    Object.values(TOKENS),
+    TRADE_SIZES
+  );
+
+  console.log(`Discovered ${pools.length} pools and ${routes.length} routes.`);
+
+  for (const pair of routes) {
+    const results = await scanPair({
+      provider,
+      pair,
+      config,
+      gasPriceWei,
+      ethUsdPrice
+    });
+
+    for (const opportunity of results) {
+      if (opportunity.error || !opportunity.isOpportunity) continue;
+
       console.log(
-        `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}: gross profit ${profitStr} ` +
-          `${pair.borrowedToken.symbol}${usdStr}${result.isOpportunity ? " -> OPPORTUNITY" : ""}`
+        "Candidate:",
+        pair.label,
+        "Net USD:",
+        opportunity.netProfitUsd
       );
 
-      if (result.isOpportunity) {
-        opportunities += 1;
-        const outcome = await maybeExecute({ opportunity: result, provider, config });
-        if (outcome.submitted) executed += 1;
-      }
+      await maybeExecute({
+        opportunity,
+        provider,
+        config
+      });
     }
   }
-
-  console.log(
-    `\nDone: ${scanned} quotes checked, ${opportunities} opportunit${opportunities === 1 ? "y" : "ies"} found, ` +
-      `${executed} transaction attempt(s).`
-  );
 }
 
-main()
-  .then(() => process.exit(0))
-  .catch((err) => {
-    console.error("flash-arb-bot scan failed:", err);
-    process.exit(1);
-  });
+main().catch(error => {
+  console.error("LIVE BOT ERROR:", error);
+  process.exitCode = 1;
+});
