@@ -35,7 +35,7 @@ async function getChainlinkEthUsdPrice(provider, maxAgeSeconds = DEFAULT_ORACLE_
     throw new Error("Chainlink ETH/USD answer is stale.");
   }
 
-  const price = Number(ethers.formatUnits(answer, decimals));
+  const price = Number(ethers.formatUnits(answer, Number(decimals)));
   if (!Number.isFinite(price) || price <= 0) throw new Error("Invalid Chainlink ETH/USD price.");
   return price;
 }
