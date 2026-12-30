@@ -74,6 +74,9 @@ describe("FlashArbExecutor", function () {
     });
     params.leg2.tokenOut = borrowAddr;
 
+    await executor.setRouterAllowed(await routerA.getAddress(), true);
+    await executor.setRouterAllowed(await routerB.getAddress(), true);
+
     const ownerBalanceBefore = await borrowToken.balanceOf(owner.address);
 
     const premiumBps = await (await ethers.getContractAt("MockPool", await executor.POOL())).premiumBps();
@@ -103,11 +106,14 @@ describe("FlashArbExecutor", function () {
     const amount = ethers.parseEther("1000");
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 3600;
 
+    await executor.setRouterAllowed(await routerA.getAddress(), true);
+    await executor.setRouterAllowed(await routerB.getAddress(), true);
+
     const params = buildParams({
       routerA: await routerA.getAddress(),
       routerB: await routerB.getAddress(),
       midToken: midAddr,
-      minProfit: 0n,
+      minProfit: ethers.parseEther("1"),
       deadline,
     });
     params.leg2.tokenOut = borrowAddr;
