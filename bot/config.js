@@ -1,3 +1,4 @@
+// Safety-hardening update pending full patch.
 
 require("dotenv").config();
 
