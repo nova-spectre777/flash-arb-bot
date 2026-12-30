@@ -3,39 +3,44 @@ require("dotenv").config();
 
 function required(name) {
   const value = process.env[name];
-  if (!value) throw new Error(`Missing environment variable: ${name}`);
+  if (!value) throw new Error(`Missing required environment variable: ${name}`);
   return value;
 }
 
-function optionalString(name, fallback) {
-  const value = process.env[name];
-  return value === undefined || value === "" ? fallback : value;
+function optional(name, fallback) {
+  return process.env[name] || fallback;
 }
 
-function optionalNumber(name, fallback) {
-  const value = process.env[name];
-  return value === undefined || value === "" ? fallback : Number(value);
+function number(name, fallback) {
+  const value = optional(name, String(fallback));
+  const parsed = Number(value);
+
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid number: ${name}`);
+  }
+
+  return parsed;
 }
 
 function loadEthUsdRoute() {
   const raw = process.env.ETH_USD_ROUTE_JSON;
-  if (!raw) return null;
-  return JSON.parse(raw);
+  return raw ? JSON.parse(raw) : null;
 }
 
 module.exports = {
-  rpcUrl: required("ARBITRUM_RPC_URL"),
-  dryRun: optionalString("DRY_RUN", "true").toLowerCase() !== "false",
+  rpcUrl: required("RPC_URL"),
+  dryRun: optional("DRY_RUN", "true").toLowerCase() !== "false",
+
   privateKey: process.env.PRIVATE_KEY,
   contractAddress: process.env.CONTRACT_ADDRESS,
 
-  aaveFlashLoanPremiumBps: BigInt(optionalNumber("AAVE_FLASH_LOAN_PREMIUM_BPS", 5)),
-  minProfitUsd: optionalNumber("MIN_PROFIT_USD", 5),
-  minProfitBufferBps: BigInt(optionalNumber("MIN_PROFIT_BUFFER_BPS", 5000)),
-  slippageBps: BigInt(optionalNumber("SLIPPAGE_BPS", 50)),
+  aaveFlashLoanPremiumBps: BigInt(number("AAVE_FLASH_LOAN_PREMIUM_BPS", 5)),
+  minProfitUsd: number("MIN_PROFIT_USD", 5),
+  minProfitBufferBps: BigInt(number("MIN_PROFIT_BUFFER_BPS", 5000)),
+  slippageBps: BigInt(number("SLIPPAGE_BPS", 50)),
 
-  gasLimitEstimate: BigInt(optionalNumber("GAS_LIMIT_ESTIMATE", 700000)),
-  gasPriceBufferPct: optionalNumber("GAS_PRICE_BUFFER_PCT", 20),
+  gasLimitEstimate: BigInt(number("GAS_LIMIT_ESTIMATE", 700000)),
+  gasPriceBufferPct: number("GAS_PRICE_BUFFER_PCT", 20),
 
   ethUsdRoute: loadEthUsdRoute()
 };
