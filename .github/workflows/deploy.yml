@@ -1,42 +1,15 @@
-
-name: Deploy FlashArbExecutor
-
+name: Deployment disabled
 on:
   workflow_dispatch:
-    inputs:
-      network:
-        description: "Network to deploy to"
-        required: true
-        default: "arbitrumSepolia"
-        type: choice
-        options:
-          - arbitrumSepolia
-          - arbitrum
-
 permissions:
   contents: read
-
 jobs:
-  deploy:
+  disabled:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Deploy FlashArbExecutor
-        env:
-          ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
-          ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
-          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
-          AAVE_POOL_ADDRESSES_PROVIDER: ${{ inputs.network == 'arbitrumSepolia' && secrets.AAVE_POOL_ADDRESSES_PROVIDER_SEPOLIA || secrets.AAVE_POOL_ADDRESSES_PROVIDER }}
-        run: npx hardhat run scripts/deploy.js --network ${{ inputs.network }}
+      - name: Explain deployment gate
+        run: |
+          echo "::error::Deployment is intentionally disabled in this repository build."
+          echo "No contract deployment or transaction signing is performed."
+          echo "Independent professional security review is required before considering deployment."
+          exit 1

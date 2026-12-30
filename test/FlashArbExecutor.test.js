@@ -38,14 +38,14 @@ describe("FlashArbExecutor", function () {
         router: routerA,
         tokenOut: midToken,
         v3Fee: 0,
-        minAmountOut: 0n,
+        minAmountOut: 1n,
       },
       leg2: {
         kind: DEX_KIND.V3,
         router: routerB,
         tokenOut: undefined, // filled by caller (borrowToken address)
         v3Fee: 3000,
-        minAmountOut: 0n,
+        minAmountOut: 1n,
       },
       minProfit,
       deadline,
@@ -73,6 +73,9 @@ describe("FlashArbExecutor", function () {
       deadline,
     });
     params.leg2.tokenOut = borrowAddr;
+
+    await executor.setRouterAllowed(await routerA.getAddress(), true);
+    await executor.setRouterAllowed(await routerB.getAddress(), true);
 
     const ownerBalanceBefore = await borrowToken.balanceOf(owner.address);
 
@@ -103,11 +106,14 @@ describe("FlashArbExecutor", function () {
     const amount = ethers.parseEther("1000");
     const deadline = (await ethers.provider.getBlock("latest")).timestamp + 3600;
 
+    await executor.setRouterAllowed(await routerA.getAddress(), true);
+    await executor.setRouterAllowed(await routerB.getAddress(), true);
+
     const params = buildParams({
       routerA: await routerA.getAddress(),
       routerB: await routerB.getAddress(),
       midToken: midAddr,
-      minProfit: 0n,
+      minProfit: ethers.parseEther("1"),
       deadline,
     });
     params.leg2.tokenOut = borrowAddr;
