@@ -1,99 +1,53 @@
-
 const { ethers } = require("ethers");
 const config = require("./config");
 const { TOKENS, DEXES, TRADE_SIZES } = require("./discovery-config");
 const { discoverPools, buildRoutes } = require("./discovery");
 const { getEthUsdPrice, scanPair } = require("./scanner");
-const { maybeExecute } = require("./executor");
 
 async function main() {
-  if (config.dryRun) {
-    throw new Error("Set DRY_RUN=false to enable live execution.");
-  }
-
-  if (!config.privateKey || !config.contractAddress) {
-    throw new Error("Missing wallet or executor configuration.");
-  }
-
-  const provider = new ethers.JsonRpcProvider(config.rpcUrl);
-  const wallet = new ethers.Wallet(config.privateKey, provider);
+  const provider = new ethers.JsonRpcProvider(config.rpcUrl, {
+    chainId: Number(config.chainId), name: "arbitrum-one",
+  });
   const network = await provider.getNetwork();
-
-  if (network.chainId !== 42161n) {
-    throw new Error("Wrong network: Arbitrum One required.");
+  if (network.chainId !== config.chainId) {
+    throw new Error(`Wrong network: expected 42161, received ${network.chainId}`);
   }
-
-  const executor = new ethers.Contract(
-    config.contractAddress,
-    require("./abis").FLASH_ARB_EXECUTOR_ABI,
-    wallet
-  );
-
-  const owner = await executor.owner();
-
-  if (owner.toLowerCase() !== wallet.address.toLowerCase()) {
-    throw new Error("Signing wallet is not the contract owner.");
-  }
-
-  console.log("LIVE EXECUTION ENABLED");
-  console.log("Wallet:", wallet.address);
-  console.log("Executor:", config.contractAddress);
-
+  const block = await provider.getBlockNumber();
   const feeData = await provider.getFeeData();
   const gasPriceWei = feeData.gasPrice ?? feeData.maxFeePerGas;
+  if (gasPriceWei === null) throw new Error("RPC did not return a usable gas price.");
 
-  const ethUsdPrice = await getEthUsdPrice(
-    provider,
-    config.ethUsdRoute
-  ).catch(() => null);
+  let ethUsdPrice = null;
+  try { ethUsdPrice = await getEthUsdPrice(provider, config.ethUsdRoute); }
+  catch (error) { console.warn("ETH/USD quote unavailable; USD profit is unknown:", error.message); }
 
-  if (ethUsdPrice === null) {
-    throw new Error("ETH/USD price unavailable. Refusing live execution.");
-  }
-
-  const pools = await discoverPools(
-    provider,
-    Object.values(TOKENS),
-    DEXES
-  );
-
-  const routes = buildRoutes(
-    pools,
-    Object.values(TOKENS),
-    TRADE_SIZES
-  );
-
-  console.log(`Discovered ${pools.length} pools and ${routes.length} routes.`);
+  const tokens = Object.values(TOKENS);
+  const pools = await discoverPools(provider, tokens, DEXES);
+  const routes = buildRoutes(pools, tokens, TRADE_SIZES);
+  console.log(JSON.stringify({
+    mode: "READ_ONLY", chainId: Number(network.chainId), block,
+    discoveredPools: pools.length, candidateRoutes: routes.length,
+    gasPriceWei: gasPriceWei.toString(), ethUsdPrice,
+    transactionSigning: false, transactionSubmission: false,
+  }, null, 2));
 
   for (const pair of routes) {
-    const results = await scanPair({
-      provider,
-      pair,
-      config,
-      gasPriceWei,
-      ethUsdPrice
-    });
-
-    for (const opportunity of results) {
-      if (opportunity.error || !opportunity.isOpportunity) continue;
-
-      console.log(
-        "Candidate:",
-        pair.label,
-        "Net USD:",
-        opportunity.netProfitUsd
-      );
-
-      await maybeExecute({
-        opportunity,
-        provider,
-        config
-      });
+    const results = await scanPair({ provider, pair, config, gasPriceWei, ethUsdPrice });
+    for (const result of results) {
+      if (result.error) {
+        console.warn("QUOTE_ERROR", pair.label, result.tradeSizeHuman, result.error);
+        continue;
+      }
+      console.log("QUOTE", JSON.stringify({
+        route: pair.label, tradeSize: result.tradeSizeHuman,
+        grossProfitRaw: result.grossProfit.toString(),
+        premiumRaw: result.premium.toString(),
+        estimatedGasCostUsd: result.gasCostUsd,
+        estimatedGrossProfitUsd: result.grossProfitUsd,
+        estimatedNetProfitUsd: result.netProfitUsd,
+        quoteOnly: true, executable: false,
+      }));
     }
   }
 }
-
-main().catch(error => {
-  console.error("LIVE BOT ERROR:", error);
-  process.exitCode = 1;
-});
+main().catch(error => { console.error("READ_ONLY_SCANNER_ERROR:", error); process.exitCode = 1; });
