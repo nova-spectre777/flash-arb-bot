@@ -38,14 +38,14 @@ describe("FlashArbExecutor", function () {
         router: routerA,
         tokenOut: midToken,
         v3Fee: 0,
-        minAmountOut: 0n,
+        minAmountOut: 1n,
       },
       leg2: {
         kind: DEX_KIND.V3,
         router: routerB,
         tokenOut: undefined, // filled by caller (borrowToken address)
         v3Fee: 3000,
-        minAmountOut: 0n,
+        minAmountOut: 1n,
       },
       minProfit,
       deadline,
