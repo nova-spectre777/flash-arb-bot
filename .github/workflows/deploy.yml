@@ -1,9 +1,6 @@
+
 name: Deploy FlashArbExecutor
 
-# Manual-only, so you can deploy entirely from the GitHub Actions "Run workflow" button (works
-# fine from mobile Safari or the GitHub mobile app) - no terminal or computer needed. The deployed
-# contract address is printed in the run's log; copy it into your PRIVATE_KEY/CONTRACT_ADDRESS
-# secrets used by scan.yml.
 on:
   workflow_dispatch:
     inputs:
@@ -16,23 +13,30 @@ on:
           - arbitrumSepolia
           - arbitrum
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: "npm"
 
-      - run: npm ci
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Deploy
+      - name: Deploy FlashArbExecutor
         env:
           ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
           ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
-          AAVE_POOL_ADDRESSES_PROVIDER: ${{ secrets.AAVE_POOL_ADDRESSES_PROVIDER }}
+          AAVE_POOL_ADDRESSES_PROVIDER: ${{ inputs.network == 'arbitrumSepolia' && secrets.AAVE_POOL_ADDRESSES_PROVIDER_SEPOLIA || secrets.AAVE_POOL_ADDRESSES_PROVIDER }}
         run: npx hardhat run scripts/deploy.js --network ${{ inputs.network }}
