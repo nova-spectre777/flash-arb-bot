@@ -3,198 +3,134 @@ const { ethers } = require("ethers");
 const { quoteLeg, quoteV2, quoteV3 } = require("./prices");
 
 const BPS_DENOMINATOR = 10000n;
+const ETH_USD_FEED = "0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612";
+const ARBITRUM_SEQUENCER_FEED = "0xFdB631F5EE196F0ed6FAa767959853A9F217697D";
+const CHAINLINK_ABI = [
+  "function decimals() view returns (uint8)",
+  "function latestRoundData() view returns (uint80 roundId,int256 answer,uint256 startedAt,uint256 updatedAt,uint80 answeredInRound)"
+];
+const SEQUENCER_GRACE_PERIOD_SECONDS = 3600;
+const DEFAULT_ORACLE_MAX_AGE_SECONDS = 3600;
 
-async function getEthUsdPrice(provider, ethUsdRoute) {
-  if (!ethUsdRoute) return null;
+async function getChainlinkEthUsdPrice(provider, maxAgeSeconds = DEFAULT_ORACLE_MAX_AGE_SECONDS) {
+  const sequencer = new ethers.Contract(ARBITRUM_SEQUENCER_FEED, CHAINLINK_ABI, provider);
+  const [, status, startedAt] = await sequencer.latestRoundData();
+  const now = BigInt(Math.floor(Date.now() / 1000));
 
-  const oneEth = ethers.parseUnits("1", 18);
-
-  const out =
-    ethUsdRoute.kind === "V2"
-      ? await quoteV2(
-          provider,
-          ethUsdRoute.router,
-          ethUsdRoute.weth,
-          ethUsdRoute.usdc,
-          oneEth
-        )
-      : await quoteV3(
-          provider,
-          ethUsdRoute.router,
-          ethUsdRoute.weth,
-          ethUsdRoute.usdc,
-          ethUsdRoute.fee,
-          oneEth
-        );
-
-  const price = Number(
-    ethers.formatUnits(out, ethUsdRoute.usdcDecimals)
-  );
-
-  if (!Number.isFinite(price) || price <= 0) {
-    throw new Error("Invalid ETH/USD quote");
+  if (status !== 0n) throw new Error("Arbitrum sequencer is down; refusing price data.");
+  if (startedAt === 0n) throw new Error("Arbitrum sequencer uptime feed is not initialized.");
+  if (now - startedAt <= BigInt(SEQUENCER_GRACE_PERIOD_SECONDS)) {
+    throw new Error("Arbitrum sequencer recovery grace period has not elapsed.");
   }
 
+  const feed = new ethers.Contract(ETH_USD_FEED, CHAINLINK_ABI, provider);
+  const [decimals, round] = await Promise.all([feed.decimals(), feed.latestRoundData()]);
+  const [, answer, , updatedAt, answeredInRound] = round;
+
+  if (answer <= 0n) throw new Error("Chainlink ETH/USD returned a non-positive answer.");
+  if (updatedAt === 0n || answeredInRound < round[0]) {
+    throw new Error("Chainlink ETH/USD round is incomplete.");
+  }
+  if (now < updatedAt || now - updatedAt > BigInt(maxAgeSeconds)) {
+    throw new Error("Chainlink ETH/USD answer is stale.");
+  }
+
+  const price = Number(ethers.formatUnits(answer, decimals));
+  if (!Number.isFinite(price) || price <= 0) {
+    throw new Error("Invalid Chainlink ETH/USD price.");
+  }
   return price;
 }
 
-function estimateGasCostUsd({
-  gasPriceWei,
-  gasLimit,
-  gasPriceBufferPct,
-  ethUsdPrice,
-}) {
+async function getEthUsdPrice(provider, ethUsdRoute, maxAgeSeconds = DEFAULT_ORACLE_MAX_AGE_SECONDS) {
+  // An explicitly configured DEX route takes precedence; otherwise use Chainlink.
+  if (!ethUsdRoute) return getChainlinkEthUsdPrice(provider, maxAgeSeconds);
+
+  const oneEth = ethers.parseUnits("1", 18);
+  const out = ethUsdRoute.kind === "V2"
+    ? await quoteV2(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, oneEth)
+    : await quoteV3(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, ethUsdRoute.fee, oneEth);
+  const price = Number(ethers.formatUnits(out, ethUsdRoute.usdcDecimals));
+  if (!Number.isFinite(price) || price <= 0) throw new Error("Invalid ETH/USD DEX quote");
+  return price;
+}
+
+function estimateGasCostUsd({ gasPriceWei, gasLimit, gasPriceBufferPct, ethUsdPrice }) {
   if (ethUsdPrice === null) return null;
-
-  const bufferedGasPrice =
-    (BigInt(gasPriceWei) *
-      BigInt(100 + gasPriceBufferPct)) / 100n;
-
-  const gasCostWei =
-    bufferedGasPrice * BigInt(gasLimit);
-
-  return (
-    Number(ethers.formatUnits(gasCostWei, 18)) *
-    ethUsdPrice
-  );
+  const bufferedGasPrice = (BigInt(gasPriceWei) * BigInt(100 + gasPriceBufferPct)) / 100n;
+  const gasCostWei = bufferedGasPrice * BigInt(gasLimit);
+  return Number(ethers.formatUnits(gasCostWei, 18)) * ethUsdPrice;
 }
 
 function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
-  const amount = Number(
-    ethers.formatUnits(
-      profitTokenUnits,
-      borrowedToken.decimals
-    )
-  );
-
+  const amount = Number(ethers.formatUnits(profitTokenUnits, borrowedToken.decimals));
   if (borrowedToken.isStable) return amount;
-
-  if (borrowedToken.isWeth && ethUsdPrice !== null) {
-    return amount * ethUsdPrice;
-  }
-
+  if (borrowedToken.isWeth && ethUsdPrice !== null) return amount * ethUsdPrice;
   return null;
 }
 
-async function scanTradeSize({
-  provider,
-  pair,
-  tradeSizeHuman,
-  config,
-  gasPriceWei,
-  ethUsdPrice,
-}) {
-  const amountIn = ethers.parseUnits(
-    tradeSizeHuman,
-    pair.borrowedToken.decimals
-  );
+function isRateLimitError(error) {
+  const message = [error?.message, error?.shortMessage, error?.info?.error?.message, error?.error?.message]
+    .filter(Boolean).join(" ");
+  return /429|compute units per second|rate.?limit|too many requests/i.test(message);
+}
 
-  const intermediateOut = await quoteLeg(
-    provider,
-    pair.legOut,
-    pair.borrowedToken.address,
-    amountIn
-  );
+async function quoteWithRetry(provider, leg, tokenIn, amountIn, attempts = 4) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await quoteLeg(provider, leg, tokenIn, amountIn);
+    } catch (error) {
+      if (!isRateLimitError(error) || attempt >= attempts - 1) throw error;
+      const delayMs = 500 * (2 ** attempt);
+      console.warn("RPC_RATE_LIMIT retrying quote", JSON.stringify({ attempt: attempt + 1, delayMs }));
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+}
 
-  const finalOut = await quoteLeg(
-    provider,
-    pair.legBack,
-    pair.intermediateToken.address,
-    intermediateOut
-  );
+async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceWei, ethUsdPrice }) {
+  const amountIn = ethers.parseUnits(tradeSizeHuman, pair.borrowedToken.decimals);
+  const intermediateOut = await quoteWithRetry(provider, pair.legOut, pair.borrowedToken.address, amountIn);
+  const finalOut = await quoteWithRetry(provider, pair.legBack, pair.intermediateToken.address, intermediateOut);
 
-  const premium =
-    (amountIn * BigInt(config.aaveFlashLoanPremiumBps)) /
-    BPS_DENOMINATOR;
-
+  const premium = (amountIn * BigInt(config.aaveFlashLoanPremiumBps)) / BPS_DENOMINATOR;
   const owed = amountIn + premium;
   const grossProfit = finalOut - owed;
-
   const gasCostUsd = estimateGasCostUsd({
-    gasPriceWei,
-    gasLimit: config.gasLimitEstimate,
-    gasPriceBufferPct: config.gasPriceBufferPct,
-    ethUsdPrice,
+    gasPriceWei, gasLimit: config.gasLimitEstimate,
+    gasPriceBufferPct: config.gasPriceBufferPct, ethUsdPrice
   });
+  const grossProfitUsd = profitInUsd(grossProfit, pair.borrowedToken, ethUsdPrice);
+  const netProfitUsd = grossProfitUsd !== null && gasCostUsd !== null
+    ? grossProfitUsd - gasCostUsd : null;
 
-  const grossProfitUsd = profitInUsd(
-    grossProfit,
-    pair.borrowedToken,
-    ethUsdPrice
-  );
-
-  const netProfitUsd =
-    grossProfitUsd !== null && gasCostUsd !== null
-      ? grossProfitUsd - gasCostUsd
-      : null;
-
-  // Fail closed: never call an opportunity profitable
-  // when its USD gas cost cannot be calculated.
-  const isOpportunity =
-    grossProfit > 0n &&
-    netProfitUsd !== null &&
-    netProfitUsd >= config.minProfitUsd;
-
+  // Read-only monitor: an unknown USD conversion is never treated as profitable.
+  const isOpportunity = grossProfit > 0n && netProfitUsd !== null && netProfitUsd >= config.minProfitUsd;
   return {
-    pair,
-    tradeSizeHuman,
-    amountIn,
-    intermediateOut,
-    finalOut,
-    premium,
-    owed,
-    grossProfit,
-    grossProfitUsd,
-    gasCostUsd,
-    netProfitUsd,
-    isOpportunity,
+    pair, tradeSizeHuman, amountIn, intermediateOut, finalOut, premium, owed,
+    grossProfit, grossProfitUsd, gasCostUsd, netProfitUsd, isOpportunity
   };
 }
 
-async function scanPair({
-  provider,
-  pair,
-  config,
-  gasPriceWei,
-  ethUsdPrice,
-}) {
+async function scanPair({ provider, pair, config, gasPriceWei, ethUsdPrice }) {
   const results = [];
-
   for (const tradeSizeHuman of pair.tradeSizes) {
     try {
-      results.push(
-        await scanTradeSize({
-          provider,
-          pair,
-          tradeSizeHuman,
-          config,
-          gasPriceWei,
-          ethUsdPrice,
-        })
-      );
+      results.push(await scanTradeSize({
+        provider, pair, tradeSizeHuman, config, gasPriceWei, ethUsdPrice
+      }));
     } catch (err) {
-      results.push({
-        pair,
-        tradeSizeHuman,
-        error: err.message,
-        isOpportunity: false,
-      });
+      results.push({ pair, tradeSizeHuman, error: err.message, isOpportunity: false });
     }
   }
-
   return results.sort((a, b) => {
     if (a.error) return 1;
     if (b.error) return -1;
-
-    const aProfit = a.netProfitUsd ?? -Infinity;
-    const bProfit = b.netProfitUsd ?? -Infinity;
-
-    return bProfit - aProfit;
+    return (b.netProfitUsd ?? -Infinity) - (a.netProfitUsd ?? -Infinity);
   });
 }
 
 module.exports = {
-  getEthUsdPrice,
-  scanTradeSize,
-  scanPair,
+  getEthUsdPrice, getChainlinkEthUsdPrice, scanTradeSize, scanPair,
+  estimateGasCostUsd, profitInUsd, isRateLimitError
 };
