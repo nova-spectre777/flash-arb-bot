@@ -1,1 +1,75 @@
+name: Export Verification Input
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile contract
+        run: npx hardhat compile
+
+      - name: Export Standard JSON
+        run: |
+          node <<'NODE'
+          const fs = require("fs");
+          const path = require("path");
+
+          const dir = "artifacts/build-info";
+          const files = fs.readdirSync(dir)
+            .filter(f => f.endsWith(".json"));
+
+          let selected;
+
+          for (const file of files) {
+            const data = JSON.parse(
+              fs.readFileSync(path.join(dir, file), "utf8")
+            );
+
+            const contract =
+              data.output?.contracts?.["contracts/FlashArbExecutor.sol"]
+                ?.FlashArbExecutor;
+
+            if (contract && data.input?.sources) {
+              selected = data.input;
+              break;
+            }
+          }
+
+          if (!selected) {
+            throw new Error("FlashArbExecutor compiler input not found");
+          }
+
+          fs.mkdirSync("verification", { recursive: true });
+          fs.writeFileSync(
+            "verification/standard-input.json",
+            JSON.stringify(selected, null, 2)
+          );
+
+          console.log("Standard JSON exported successfully.");
+          NODE
+
+      - name: Upload verification file
+        uses: actions/upload-artifact@v4
+        with:
+          name: arbiscan-verification-input
+          path: verification/standard-input.json
+          if-no-files-found: error
 
