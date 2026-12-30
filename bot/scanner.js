@@ -19,16 +19,16 @@ async function getChainlinkEthUsdPrice(provider, maxAgeSeconds = DEFAULT_ORACLE_
 
   if (status !== 0n) throw new Error("Arbitrum sequencer is down; refusing price data.");
   if (startedAt === 0n) throw new Error("Arbitrum sequencer uptime feed is not initialized.");
-  if (now - startedAt <= BigInt(SEQUENCER_GRACE_PERIOD_SECONDS)) {
+  if (now < startedAt || now - startedAt <= BigInt(SEQUENCER_GRACE_PERIOD_SECONDS)) {
     throw new Error("Arbitrum sequencer recovery grace period has not elapsed.");
   }
 
   const feed = new ethers.Contract(ETH_USD_FEED, CHAINLINK_ABI, provider);
   const [decimals, round] = await Promise.all([feed.decimals(), feed.latestRoundData()]);
-  const [, answer, , updatedAt, answeredInRound] = round;
+  const [roundId, answer, , updatedAt, answeredInRound] = round;
 
   if (answer <= 0n) throw new Error("Chainlink ETH/USD returned a non-positive answer.");
-  if (updatedAt === 0n || answeredInRound < round[0]) {
+  if (updatedAt === 0n || answeredInRound < roundId) {
     throw new Error("Chainlink ETH/USD round is incomplete.");
   }
   if (now < updatedAt || now - updatedAt > BigInt(maxAgeSeconds)) {
@@ -36,23 +36,25 @@ async function getChainlinkEthUsdPrice(provider, maxAgeSeconds = DEFAULT_ORACLE_
   }
 
   const price = Number(ethers.formatUnits(answer, decimals));
-  if (!Number.isFinite(price) || price <= 0) {
-    throw new Error("Invalid Chainlink ETH/USD price.");
-  }
+  if (!Number.isFinite(price) || price <= 0) throw new Error("Invalid Chainlink ETH/USD price.");
   return price;
 }
 
 async function getEthUsdPrice(provider, ethUsdRoute, maxAgeSeconds = DEFAULT_ORACLE_MAX_AGE_SECONDS) {
-  // An explicitly configured DEX route takes precedence; otherwise use Chainlink.
-  if (!ethUsdRoute) return getChainlinkEthUsdPrice(provider, maxAgeSeconds);
-
-  const oneEth = ethers.parseUnits("1", 18);
-  const out = ethUsdRoute.kind === "V2"
-    ? await quoteV2(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, oneEth)
-    : await quoteV3(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, ethUsdRoute.fee, oneEth);
-  const price = Number(ethers.formatUnits(out, ethUsdRoute.usdcDecimals));
-  if (!Number.isFinite(price) || price <= 0) throw new Error("Invalid ETH/USD DEX quote");
-  return price;
+  if (ethUsdRoute) {
+    try {
+      const oneEth = ethers.parseUnits("1", 18);
+      const out = ethUsdRoute.kind === "V2"
+        ? await quoteV2(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, oneEth)
+        : await quoteV3(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, ethUsdRoute.fee, oneEth);
+      const price = Number(ethers.formatUnits(out, ethUsdRoute.usdcDecimals));
+      if (Number.isFinite(price) && price > 0) return price;
+      throw new Error("Invalid ETH/USD DEX quote");
+    } catch (error) {
+      console.warn("Configured ETH/USD DEX route failed; trying Chainlink:", error.message);
+    }
+  }
+  return getChainlinkEthUsdPrice(provider, maxAgeSeconds);
 }
 
 function estimateGasCostUsd({ gasPriceWei, gasLimit, gasPriceBufferPct, ethUsdPrice }) {
@@ -92,7 +94,6 @@ async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceW
   const amountIn = ethers.parseUnits(tradeSizeHuman, pair.borrowedToken.decimals);
   const intermediateOut = await quoteWithRetry(provider, pair.legOut, pair.borrowedToken.address, amountIn);
   const finalOut = await quoteWithRetry(provider, pair.legBack, pair.intermediateToken.address, intermediateOut);
-
   const premium = (amountIn * BigInt(config.aaveFlashLoanPremiumBps)) / BPS_DENOMINATOR;
   const owed = amountIn + premium;
   const grossProfit = finalOut - owed;
@@ -103,9 +104,8 @@ async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceW
   const grossProfitUsd = profitInUsd(grossProfit, pair.borrowedToken, ethUsdPrice);
   const netProfitUsd = grossProfitUsd !== null && gasCostUsd !== null
     ? grossProfitUsd - gasCostUsd : null;
-
-  // Read-only monitor: an unknown USD conversion is never treated as profitable.
   const isOpportunity = grossProfit > 0n && netProfitUsd !== null && netProfitUsd >= config.minProfitUsd;
+
   return {
     pair, tradeSizeHuman, amountIn, intermediateOut, finalOut, premium, owed,
     grossProfit, grossProfitUsd, gasCostUsd, netProfitUsd, isOpportunity
